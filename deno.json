@@ -1,0 +1,6 @@
+{
+  "tasks": {
+    "run": "deno run main.ts",
+    "test": "deno test src/"
+  }
+}
