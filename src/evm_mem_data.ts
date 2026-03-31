@@ -1,84 +1,122 @@
-// EVM data/hash opcodes 0x20, 0x35-0x39:
-// KECCAK256, CALLDATALOAD, CALLDATASIZE, CALLDATACOPY, CODESIZE, CODECOPY.
-// Memory expansion charged on copies/hashes. Returns false if opcode not handled.
+// EVM data and hash opcodes:
+// KECCAK256 (0x20), CALLDATALOAD (0x35), CALLDATASIZE (0x36),
+// CALLDATACOPY (0x37), CODESIZE (0x38), CODECOPY (0x39).
+//
+// These opcodes interact with memory, calldata, and the executing bytecode.
+// Copy opcodes (CALLDATACOPY, CODECOPY) charge 3 base + 3 per word copied,
+// plus memory expansion if needed. KECCAK256 charges 30 base + 6 per word
+// hashed, plus expansion. Bytes read past the end of calldata/code are zero.
+//
+// Returns false if the opcode is not in this module's range.
+
 import { keccak256 } from "./keccak256.ts";
-import { type EC } from "./evm_mem_rw.ts";
-export function evmMemData(op: number, ec: EC): boolean {
+import { type ExecutionContext } from "./evm_mem_rw.ts";
+
+export function evmMemData(op: number, ctx: ExecutionContext): boolean {
   const pop = (): bigint => {
-    if (!ec.s.length) {
-      ec.ok = false;
+    if (!ctx.stack.length) {
+      ctx.ok = false;
       return 0n;
     }
-    return ec.s.pop()!;
+    return ctx.stack.pop()!;
   };
-  const push = (v: bigint) => {
-    if (ec.s.length >= 1024) ec.ok = false;
-    else ec.s.push(v);
+
+  const push = (value: bigint) => {
+    if (ctx.stack.length >= 1024) ctx.ok = false;
+    else ctx.stack.push(value);
   };
-  const b2n = (b: Iterable<number>) => {
-    let v = 0n;
-    for (const x of b) v = v * 256n + BigInt(x);
-    return v;
+
+  /** Convert a byte sequence to a big-endian uint256. */
+  const bytesToBigInt = (bytes: Iterable<number>) => {
+    let value = 0n;
+    for (const b of bytes) value = value * 256n + BigInt(b);
+    return value;
   };
-  const mc = (w: number) => BigInt(Math.floor(w * w / 512) + 3 * w);
-  const expand = (sz: number) => {
-    const nw = Math.ceil(sz / 32), ow = Math.ceil(ec.mem.length / 32);
-    if (nw > ow) {
-      ec.g -= mc(nw) - mc(ow);
-      if (ec.g < 0n) ec.ok = false;
-      while (ec.mem.length < nw * 32) ec.mem.push(0);
+
+  // Quadratic memory cost: words^2/512 + 3*words
+  const memoryCost = (words: number) =>
+    BigInt(Math.floor(words * words / 512) + 3 * words);
+
+  // Expand memory if needed, charging gas for new words
+  const expandMemory = (byteSize: number) => {
+    const newWords = Math.ceil(byteSize / 32);
+    const oldWords = Math.ceil(ctx.memory.length / 32);
+    if (newWords > oldWords) {
+      ctx.gas -= memoryCost(newWords) - memoryCost(oldWords);
+      if (ctx.gas < 0n) ctx.ok = false;
+      while (ctx.memory.length < newWords * 32) ctx.memory.push(0);
     }
   };
-  const g = (n: bigint) => {
-    if ((ec.g -= n) < 0n) ec.ok = false;
+
+  const deductGas = (amount: bigint) => {
+    if ((ctx.gas -= amount) < 0n) ctx.ok = false;
   };
+
   switch (op) {
-    case 0x20: { // KECCAK256(offset, size)
-      const off = Number(pop()), sz = Number(pop());
-      g(30n + 6n * BigInt(Math.ceil(sz / 32)));
-      if (sz > 0) expand(off + sz);
-      push(b2n(keccak256(new Uint8Array(ec.mem.slice(off, off + sz)))));
+    case 0x20: { // KECCAK256(offset, size): hash memory[offset..offset+size]
+      const offset = Number(pop());
+      const size = Number(pop());
+      // Gas: 30 base + 6 per 32-byte word (rounded up)
+      deductGas(30n + 6n * BigInt(Math.ceil(size / 32)));
+      if (size > 0) expandMemory(offset + size);
+      const hash = keccak256(new Uint8Array(ctx.memory.slice(offset, offset + size)));
+      push(bytesToBigInt(hash));
       break;
     }
-    case 0x35: { // CALLDATALOAD(offset)
-      g(3n);
-      const off = Number(pop()), buf = new Uint8Array(32);
+
+    case 0x35: { // CALLDATALOAD(offset): read 32 bytes from calldata as uint256
+      deductGas(3n);
+      const offset = Number(pop());
+      const buf = new Uint8Array(32); // zero-initialized; bytes past end stay 0
       for (let i = 0; i < 32; i++) {
-        if (off + i < ec.cd.length) buf[i] = ec.cd[off + i];
+        if (offset + i < ctx.calldata.length) buf[i] = ctx.calldata[offset + i];
       }
-      push(b2n(buf));
+      push(bytesToBigInt(buf));
       break;
     }
-    case 0x36:
-      g(3n);
-      push(BigInt(ec.cd.length));
-      break; // CALLDATASIZE
-    case 0x37: { // CALLDATACOPY(destOffset, offset, size)
-      const dst = Number(pop()), off = Number(pop()), sz = Number(pop());
-      g(3n + 3n * BigInt(Math.ceil(sz / 32)));
-      if (sz > 0) {
-        expand(dst + sz);
-        for (let i = 0; i < sz; i++) {
-          ec.mem[dst + i] = off + i < ec.cd.length ? ec.cd[off + i] : 0;
+
+    case 0x36: // CALLDATASIZE: push the byte length of calldata
+      deductGas(3n);
+      push(BigInt(ctx.calldata.length));
+      break;
+
+    case 0x37: { // CALLDATACOPY(destOffset, offset, size): copy calldata to memory
+      const destOffset = Number(pop());
+      const srcOffset = Number(pop());
+      const size = Number(pop());
+      // Gas: 3 base + 3 per word copied
+      deductGas(3n + 3n * BigInt(Math.ceil(size / 32)));
+      if (size > 0) {
+        expandMemory(destOffset + size);
+        for (let i = 0; i < size; i++) {
+          ctx.memory[destOffset + i] =
+            srcOffset + i < ctx.calldata.length ? ctx.calldata[srcOffset + i] : 0;
         }
       }
       break;
     }
-    case 0x38:
-      g(3n);
-      push(BigInt(ec.code.length));
-      break; // CODESIZE
-    case 0x39: { // CODECOPY(destOffset, offset, size)
-      const dst = Number(pop()), off = Number(pop()), sz = Number(pop());
-      g(3n + 3n * BigInt(Math.ceil(sz / 32)));
-      if (sz > 0) {
-        expand(dst + sz);
-        for (let i = 0; i < sz; i++) {
-          ec.mem[dst + i] = off + i < ec.code.length ? ec.code[off + i] : 0;
+
+    case 0x38: // CODESIZE: push the byte length of the executing bytecode
+      deductGas(3n);
+      push(BigInt(ctx.code.length));
+      break;
+
+    case 0x39: { // CODECOPY(destOffset, offset, size): copy bytecode to memory
+      const destOffset = Number(pop());
+      const srcOffset = Number(pop());
+      const size = Number(pop());
+      // Gas: 3 base + 3 per word copied
+      deductGas(3n + 3n * BigInt(Math.ceil(size / 32)));
+      if (size > 0) {
+        expandMemory(destOffset + size);
+        for (let i = 0; i < size; i++) {
+          ctx.memory[destOffset + i] =
+            srcOffset + i < ctx.code.length ? ctx.code[srcOffset + i] : 0;
         }
       }
       break;
     }
+
     default:
       return false;
   }

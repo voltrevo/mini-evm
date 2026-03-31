@@ -1,69 +1,142 @@
-import { type EC, evmMemRW } from "./evm_mem_rw.ts";
+// Tests for EVM memory read/write opcodes (evmMemRW).
 
-function mk(gas = 1000000n): EC {
-  return { s: [], g: gas, ok: true, mem: [], cd: new Uint8Array(0), code: new Uint8Array(0) };
+import { type ExecutionContext, evmMemRW } from "./evm_mem_rw.ts";
+
+function makeCtx(gas = 1000000n): ExecutionContext {
+  return {
+    stack: [], gas, ok: true,
+    memory: [], calldata: new Uint8Array(0), code: new Uint8Array(0),
+  };
 }
 
 Deno.test("evmMemRW: MSTORE/MLOAD/MSTORE8/MSIZE spec values and gas", () => {
-  const ec1 = mk();
-  ec1.s.push(0x42n); ec1.s.push(0n); evmMemRW(0x52, ec1);
-  if (ec1.mem[31] !== 0x42) throw new Error("mstore byte");
-  if (ec1.mem[0] !== 0) throw new Error("mstore msb");
-  const ec2 = mk();
-  ec2.s.push(0xffn); ec2.s.push(0n); evmMemRW(0x52, ec2);
-  ec2.s.push(0n); evmMemRW(0x51, ec2);
-  if (ec2.s[0] !== 0xffn) throw new Error("mload basic");
-  const ec3 = mk();
-  ec3.s.push(0xffn); ec3.s.push(0n); evmMemRW(0x52, ec3);
-  ec3.s.push(1n); evmMemRW(0x51, ec3);
-  if (ec3.s[0] !== 0xff00n) throw new Error("mload unaligned: " + ec3.s[0]);
-  const ec4 = mk();
-  ec4.s.push(0xabn); ec4.s.push(0n); evmMemRW(0x53, ec4);
-  ec4.s.push(0n); evmMemRW(0x51, ec4);
-  if (ec4.s[0] !== (0xabn << 248n)) throw new Error("mstore8");
-  const ec5 = mk(); evmMemRW(0x59, ec5);
-  if (ec5.s[0] !== 0n) throw new Error("msize init");
-  const ec6 = mk();
-  ec6.s.push(0x42n); ec6.s.push(0n); evmMemRW(0x52, ec6); evmMemRW(0x59, ec6);
-  if (ec6.s[0] !== 32n) throw new Error("msize grow");
-  const ec7 = mk();
-  ec7.s.push(0x42n); ec7.s.push(0x20n); evmMemRW(0x52, ec7); evmMemRW(0x59, ec7);
-  if (ec7.s[0] !== 64n) throw new Error("msize grow2");
-  const ec8 = mk();
-  ec8.s.push(1n); ec8.s.push(33n); evmMemRW(0x52, ec8); evmMemRW(0x59, ec8);
-  if (ec8.s[0] !== 96n) throw new Error("mem expand: " + ec8.s[0]);
-  const ec9 = mk();
-  ec9.s.push(0x42n); ec9.s.push(0n); const g0 = ec9.g; evmMemRW(0x52, ec9);
-  if (g0 - ec9.g !== 6n) throw new Error("gas mstore: " + (g0 - ec9.g));
-  ec9.s.push(0n); const g1 = ec9.g; evmMemRW(0x51, ec9);
-  if (g1 - ec9.g !== 3n) throw new Error("gas mload: " + (g1 - ec9.g));
+  // MSTORE(0, 0x42): stores big-endian — byte 31 = 0x42, byte 0 = 0
+  const ctxStore = makeCtx();
+  ctxStore.stack.push(0x42n, 0n);
+  evmMemRW(0x52, ctxStore);
+  if (ctxStore.memory[31] !== 0x42) throw new Error("MSTORE: byte 31");
+  if (ctxStore.memory[0] !== 0) throw new Error("MSTORE: byte 0 (MSB)");
+
+  // MLOAD after MSTORE: round-trip preserves value
+  const ctxLoad = makeCtx();
+  ctxLoad.stack.push(0xffn, 0n);
+  evmMemRW(0x52, ctxLoad);
+  ctxLoad.stack.push(0n);
+  evmMemRW(0x51, ctxLoad);
+  if (ctxLoad.stack[0] !== 0xffn) throw new Error("MLOAD basic");
+
+  // MLOAD at offset 1 after MSTORE(0, 0xff): reads shifted value
+  const ctxUnaligned = makeCtx();
+  ctxUnaligned.stack.push(0xffn, 0n);
+  evmMemRW(0x52, ctxUnaligned);
+  ctxUnaligned.stack.push(1n);
+  evmMemRW(0x51, ctxUnaligned);
+  if (ctxUnaligned.stack[0] !== 0xff00n) throw new Error("MLOAD unaligned: " + ctxUnaligned.stack[0]);
+
+  // MSTORE8: stores only the low byte
+  const ctxStore8 = makeCtx();
+  ctxStore8.stack.push(0xabn, 0n);
+  evmMemRW(0x53, ctxStore8);
+  ctxStore8.stack.push(0n);
+  evmMemRW(0x51, ctxStore8);
+  if (ctxStore8.stack[0] !== (0xabn << 248n)) throw new Error("MSTORE8");
+
+  // MSIZE: 0 before any memory access
+  const ctxSizeInit = makeCtx();
+  evmMemRW(0x59, ctxSizeInit);
+  if (ctxSizeInit.stack[0] !== 0n) throw new Error("MSIZE initial = 0");
+
+  // MSIZE after MSTORE(0, x): grows to 32 bytes (1 word)
+  const ctxSizeGrow = makeCtx();
+  ctxSizeGrow.stack.push(0x42n, 0n);
+  evmMemRW(0x52, ctxSizeGrow);
+  evmMemRW(0x59, ctxSizeGrow);
+  if (ctxSizeGrow.stack[0] !== 32n) throw new Error("MSIZE after 1 word = 32");
+
+  // MSIZE after MSTORE(32, x): grows to 64 bytes (2 words)
+  const ctxSizeGrow2 = makeCtx();
+  ctxSizeGrow2.stack.push(0x42n, 0x20n);
+  evmMemRW(0x52, ctxSizeGrow2);
+  evmMemRW(0x59, ctxSizeGrow2);
+  if (ctxSizeGrow2.stack[0] !== 64n) throw new Error("MSIZE after 2 words = 64");
+
+  // MSTORE at unaligned offset forces extra word: MSTORE(33, 1) → 3 words = 96
+  const ctxExpand = makeCtx();
+  ctxExpand.stack.push(1n, 33n);
+  evmMemRW(0x52, ctxExpand);
+  evmMemRW(0x59, ctxExpand);
+  if (ctxExpand.stack[0] !== 96n) throw new Error("MSIZE expand: " + ctxExpand.stack[0]);
+
+  // Gas: MSTORE(0, x) = 3 base + 3 expansion (1 word) = 6
+  const ctxGas = makeCtx();
+  ctxGas.stack.push(0x42n, 0n);
+  const gasBefore = ctxGas.gas;
+  evmMemRW(0x52, ctxGas);
+  if (gasBefore - ctxGas.gas !== 6n) throw new Error("MSTORE gas: " + (gasBefore - ctxGas.gas));
+
+  // MLOAD at same offset: 3 base, no new expansion
+  ctxGas.stack.push(0n);
+  const gasBeforeLoad = ctxGas.gas;
+  evmMemRW(0x51, ctxGas);
+  if (gasBeforeLoad - ctxGas.gas !== 3n) throw new Error("MLOAD gas: " + (gasBeforeLoad - ctxGas.gas));
 });
 
-Deno.test("evmMemRW: stack underflow, overflow, OOG, unrecognized opcode", () => {
-  const ec1 = mk(); evmMemRW(0x51, ec1);
-  if (ec1.ok) throw new Error("underflow should fail");
-  const ec2 = mk(); ec2.s.push(0n); evmMemRW(0x52, ec2);
-  if (ec2.ok) throw new Error("mstore 1-item underflow");
-  const ec3 = mk(5n); ec3.s.push(0x42n); ec3.s.push(0n); evmMemRW(0x52, ec3);
-  if (ec3.ok) throw new Error("oog mstore");
-  const ec4 = mk(3n); ec4.s.push(0n); evmMemRW(0x51, ec4);
-  if (ec4.ok) throw new Error("expansion oog");
-  const ec5 = mk();
-  for (let i = 0; i < 1024; i++) ec5.s.push(0n);
-  evmMemRW(0x59, ec5);
-  if (ec5.ok) throw new Error("stack overflow");
-  const ec6 = mk(); const r = evmMemRW(0x50, ec6);
-  if (r) throw new Error("unknown opcode should return false");
-  if (!ec6.ok) throw new Error("unknown opcode should not affect ok");
+Deno.test("evmMemRW: stack underflow, overflow, OOG, unrecognized", () => {
+  // MLOAD with empty stack
+  const ctxUnderflow = makeCtx();
+  evmMemRW(0x51, ctxUnderflow);
+  if (ctxUnderflow.ok) throw new Error("MLOAD underflow should fail");
+
+  // MSTORE with only 1 item (needs 2)
+  const ctxMstoreShort = makeCtx();
+  ctxMstoreShort.stack.push(0n);
+  evmMemRW(0x52, ctxMstoreShort);
+  if (ctxMstoreShort.ok) throw new Error("MSTORE 1-item underflow");
+
+  // OOG: MSTORE needs 3 base + 3 expansion = 6, only 5 available
+  const ctxOog = makeCtx(5n);
+  ctxOog.stack.push(0x42n, 0n);
+  evmMemRW(0x52, ctxOog);
+  if (ctxOog.ok) throw new Error("MSTORE OOG");
+
+  // Expansion OOG: MLOAD base cost passes but expansion fails
+  const ctxExpandOog = makeCtx(3n);
+  ctxExpandOog.stack.push(0n);
+  evmMemRW(0x51, ctxExpandOog);
+  if (ctxExpandOog.ok) throw new Error("expansion OOG");
+
+  // Stack overflow: 1024 items, MSIZE tries to push 1025th
+  const ctxOverflow = makeCtx();
+  for (let i = 0; i < 1024; i++) ctxOverflow.stack.push(0n);
+  evmMemRW(0x59, ctxOverflow);
+  if (ctxOverflow.ok) throw new Error("stack overflow");
+
+  // Unrecognized opcode: returns false, doesn't modify state
+  const ctxUnknown = makeCtx();
+  const handled = evmMemRW(0x50, ctxUnknown);
+  if (handled) throw new Error("unknown opcode should return false");
+  if (!ctxUnknown.ok) throw new Error("unknown opcode should not affect ok");
 });
 
 Deno.test("evmMemRW: OOG in base gas deduction (gas < 3)", () => {
-  const ec1 = mk(2n); ec1.s.push(0x42n); ec1.s.push(0n); evmMemRW(0x52, ec1);
-  if (ec1.ok) throw new Error("mstore oog base gas");
-  const ec2 = mk(2n); ec2.s.push(0n); evmMemRW(0x51, ec2);
-  if (ec2.ok) throw new Error("mload oog base gas");
-  const ec3 = mk(2n); ec3.s.push(0xffn); ec3.s.push(0n); evmMemRW(0x53, ec3);
-  if (ec3.ok) throw new Error("mstore8 oog base gas");
-  const ec4 = mk(1n); evmMemRW(0x59, ec4);
-  if (ec4.ok) throw new Error("msize oog");
+  // MSTORE base cost is 3; with only 2 gas, fails immediately
+  const ctxMstore = makeCtx(2n);
+  ctxMstore.stack.push(0x42n, 0n);
+  evmMemRW(0x52, ctxMstore);
+  if (ctxMstore.ok) throw new Error("MSTORE base OOG");
+
+  const ctxMload = makeCtx(2n);
+  ctxMload.stack.push(0n);
+  evmMemRW(0x51, ctxMload);
+  if (ctxMload.ok) throw new Error("MLOAD base OOG");
+
+  const ctxMstore8 = makeCtx(2n);
+  ctxMstore8.stack.push(0xffn, 0n);
+  evmMemRW(0x53, ctxMstore8);
+  if (ctxMstore8.ok) throw new Error("MSTORE8 base OOG");
+
+  // MSIZE costs 2; with only 1 gas, fails
+  const ctxMsize = makeCtx(1n);
+  evmMemRW(0x59, ctxMsize);
+  if (ctxMsize.ok) throw new Error("MSIZE OOG");
 });

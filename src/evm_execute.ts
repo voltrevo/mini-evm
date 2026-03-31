@@ -1,117 +1,157 @@
-// EVM main execution loop. Dispatches all opcodes: delegates arithmetic
-// (0x01-0x0b), bitwise (0x10-0x1d), memory (0x20,0x35-0x39,0x51-0x53,0x59),
-// and stack (0x50,0x60-0x9f) to specialized modules; handles STOP/JUMP/JUMPI/
-// JUMPDEST/PC/RETURN/REVERT/INVALID inline. Default gas: 1_000_000.
+// EVM main execution loop.
+//
+// Fetches opcodes one at a time, dispatching to specialized modules:
+//   - Stack ops (PUSH/POP/DUP/SWAP): evm_stack.ts
+//   - Arithmetic (ADD through SIGNEXTEND): evm_arith.ts
+//   - Comparison/bitwise (LT through SAR): evm_bitwise.ts
+//   - Memory read/write (MLOAD/MSTORE/MSIZE): evm_mem_rw.ts
+//   - Data/hash (KECCAK256, CALLDATA*, CODE*): evm_mem_data.ts
+//
+// Control flow opcodes (STOP, JUMP, JUMPI, JUMPDEST, PC, RETURN, REVERT,
+// INVALID) are handled inline in the main loop.
+//
+// Execution halts when:
+//   - STOP/RETURN: success with optional return data
+//   - REVERT: failure with optional return data
+//   - INVALID (0xfe): failure, all gas consumed
+//   - PC reaches end of bytecode: implicit STOP (success, no data)
+//   - Out of gas or stack error: failure
+//   - Unrecognized opcode: consumes all gas, halts with failure
+
 import { evmArith } from "./evm_arith.ts";
 import { evmBitwise } from "./evm_bitwise.ts";
-import { type EC, evmMemRW } from "./evm_mem_rw.ts";
+import { type ExecutionContext, evmMemRW } from "./evm_mem_rw.ts";
 import { evmMemData } from "./evm_mem_data.ts";
 import { evmStack } from "./evm_stack.ts";
+
 export type EvmResult = {
   success: boolean;
   returnData: Uint8Array;
   gasUsed: bigint;
 };
-export function evmExecute(o: {
+
+/** Default gas limit if none specified. */
+const DEFAULT_GAS = 1_000_000n;
+
+export function evmExecute(opts: {
   code: Uint8Array;
   calldata?: Uint8Array;
   gas?: bigint;
 }): EvmResult {
-  const gl = o.gas ?? 1_000_000n;
-  const ec: EC = {
-    s: [],
-    g: gl,
+  const gasLimit = opts.gas ?? DEFAULT_GAS;
+
+  const ctx: ExecutionContext = {
+    stack: [],
+    gas: gasLimit,
     ok: true,
-    mem: [],
-    cd: o.calldata ?? new Uint8Array(0),
-    code: o.code,
+    memory: [],
+    calldata: opts.calldata ?? new Uint8Array(0),
+    code: opts.code,
   };
-  const c = o.code;
+
+  const bytecode = opts.code;
+
   const pop = (): bigint => {
-    if (!ec.s.length) {
-      ec.ok = false;
+    if (!ctx.stack.length) {
+      ctx.ok = false;
       return 0n;
     }
-    return ec.s.pop()!;
+    return ctx.stack.pop()!;
   };
-  const g = (n: bigint) => {
-    if ((ec.g -= n) < 0n) ec.ok = false;
+
+  const deductGas = (amount: bigint) => {
+    if ((ctx.gas -= amount) < 0n) ctx.ok = false;
   };
+
+  const result = (success: boolean, returnData: Uint8Array): EvmResult => ({
+    success,
+    returnData,
+    gasUsed: gasLimit - ctx.gas,
+  });
+
   let pc = 0;
-  while (ec.ok) {
-    if (pc >= c.length) {
-      return {
-        success: true,
-        returnData: new Uint8Array(0),
-        gasUsed: gl - ec.g,
-      };
+
+  while (ctx.ok) {
+    // Implicit STOP: PC past end of bytecode
+    if (pc >= bytecode.length) {
+      return result(true, new Uint8Array(0));
     }
-    const op = c[pc++];
-    const np = evmStack(op, ec, pc, c);
-    if (np !== false) {
-      pc = np;
+
+    const op = bytecode[pc++];
+
+    // Try stack opcodes first (most frequent: PUSH is in nearly every program).
+    // evmStack returns the new PC, or false if the opcode isn't a stack op.
+    const newPc = evmStack(op, ctx, pc, bytecode);
+    if (newPc !== false) {
+      pc = newPc;
       continue;
     }
+
+    // Try arithmetic, comparison/bitwise, memory, and data modules
     if (
-      evmArith(op, ec) || evmBitwise(op, ec) || evmMemRW(op, ec) ||
-      evmMemData(op, ec)
+      evmArith(op, ctx) || evmBitwise(op, ctx) || evmMemRW(op, ctx) ||
+      evmMemData(op, ctx)
     ) continue;
+
+    // Control flow opcodes handled inline
     switch (op) {
-      case 0x00:
-        return {
-          success: true,
-          returnData: new Uint8Array(0),
-          gasUsed: gl - ec.g,
-        };
-      case 0x56: {
-        g(8n);
-        const d = Number(pop());
-        if (!ec.ok) break;
-        if (c[d] !== 0x5b) ec.ok = false;
-        else pc = d;
+      case 0x00: // STOP: halt with success, no return data
+        return result(true, new Uint8Array(0));
+
+      case 0x56: { // JUMP: unconditional jump to destination
+        deductGas(8n);
+        const dest = Number(pop());
+        if (!ctx.ok) break;
+        // Destination must be a JUMPDEST (0x5b) instruction
+        if (bytecode[dest] !== 0x5b) ctx.ok = false;
+        else pc = dest;
         break;
       }
-      case 0x57: {
-        g(8n);
-        const d = Number(pop()), cnd = pop();
-        if (!ec.ok) break;
-        if (cnd !== 0n) {
-          if (c[d] !== 0x5b) ec.ok = false;
-          else pc = d;
+
+      case 0x57: { // JUMPI: conditional jump (jump if condition != 0)
+        deductGas(8n);
+        const dest = Number(pop());
+        const condition = pop();
+        if (!ctx.ok) break;
+        if (condition !== 0n) {
+          if (bytecode[dest] !== 0x5b) ctx.ok = false;
+          else pc = dest;
         }
         break;
       }
-      case 0x58:
-        g(2n);
-        ec.s.push(BigInt(pc - 1));
+
+      case 0x58: // PC: push the PC of this instruction (before increment)
+        deductGas(2n);
+        ctx.stack.push(BigInt(pc - 1));
         break;
-      case 0x5b:
-        g(1n);
+
+      case 0x5b: // JUMPDEST: marks a valid jump destination (no-op otherwise)
+        deductGas(1n);
         break;
-      case 0xf3: {
-        const off = Number(pop()), sz = Number(pop());
-        if (!ec.ok) break;
-        return {
-          success: true,
-          returnData: new Uint8Array(ec.mem.slice(off, off + sz)),
-          gasUsed: gl - ec.g,
-        };
+
+      case 0xf3: { // RETURN: halt with success, return memory[offset..offset+size]
+        const offset = Number(pop());
+        const size = Number(pop());
+        if (!ctx.ok) break;
+        return result(true, new Uint8Array(ctx.memory.slice(offset, offset + size)));
       }
-      case 0xfd: {
-        const off = Number(pop()), sz = Number(pop());
-        if (!ec.ok) break;
-        return {
-          success: false,
-          returnData: new Uint8Array(ec.mem.slice(off, off + sz)),
-          gasUsed: gl - ec.g,
-        };
+
+      case 0xfd: { // REVERT: halt with failure, return memory[offset..offset+size]
+        const offset = Number(pop());
+        const size = Number(pop());
+        if (!ctx.ok) break;
+        return result(false, new Uint8Array(ctx.memory.slice(offset, offset + size)));
       }
-      case 0xfe:
-        return { success: false, returnData: new Uint8Array(0), gasUsed: gl };
-      default:
-        ec.g = 0n;
-        ec.ok = false;
+
+      case 0xfe: // INVALID: explicit invalid instruction, consumes ALL remaining gas
+        return { success: false, returnData: new Uint8Array(0), gasUsed: gasLimit };
+
+      default: // Unrecognized opcode: consume all gas and halt
+        ctx.gas = 0n;
+        ctx.ok = false;
     }
   }
-  return { success: false, returnData: new Uint8Array(0), gasUsed: gl - ec.g };
+
+  // Execution failed (OOG, stack error, bad jump, etc.)
+  return { success: false, returnData: new Uint8Array(0), gasUsed: gasLimit - ctx.gas };
 }
